@@ -1,0 +1,10 @@
+torch>=2.1
+numpy
+h5py
+gymnasium
+pymunk
+pygame
+opencv-python
+shapely
+scikit-image
+loguru

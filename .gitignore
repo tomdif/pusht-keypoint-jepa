@@ -1,0 +1,6 @@
+local_pusht/pusht_state.npz
+ckpts/
+logs/
+__pycache__/
+*.pyc
+.DS_Store

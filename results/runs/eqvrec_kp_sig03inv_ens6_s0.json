@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_sig03inv_ens6",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 0,
+ "params": 429649,
+ "success": 92.0,
+ "diag": {
+  "probe_r2": 0.9629318393495461,
+  "probe_r2_agent": 0.9984572944748364,
+  "probe_r2_block": 0.9885699493331461,
+  "probe_r2_angle": 0.9017682742406554,
+  "align": 0.8745229994648103
+ },
+ "train_time": 0.7640860080718994,
+ "log": []
+}

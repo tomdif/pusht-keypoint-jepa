@@ -1,0 +1,15 @@
+/usr/local/lib/python3.12/dist-packages/pygame/pkgdata.py:25: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  from pkg_resources import resource_stream, resource_exists
+/usr/local/lib/python3.12/dist-packages/gymnasium/spaces/box.py:424: UserWarning: [33mWARN: Casting input x to numpy array.[0m
+  gym.logger.warn("Casting input x to numpy array.")
+EP 891624 1
+EP 894231 1
+EP 990141 1
+EP 1009921 1
+EP 1041036 1
+EP 1046916 1
+EP 1065393 1
+EP 1086968 1
+EP 1098180 1
+EP 1119281 1
+SIMOPEN N=10 d=25 NS=300 IT=30 succ=100 213s

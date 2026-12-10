@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_sig03inv_d20",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 1,
+ "params": 429649,
+ "success": 91.0,
+ "diag": {
+  "probe_r2": 0.9700847224829245,
+  "probe_r2_agent": 0.9989375267795608,
+  "probe_r2_block": 0.9900995365061367,
+  "probe_r2_angle": 0.9212171041630761,
+  "align": 0.8743656025010432
+ },
+ "train_time": 3.316721200942993,
+ "log": []
+}
