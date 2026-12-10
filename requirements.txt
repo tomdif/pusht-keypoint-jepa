@@ -8,3 +8,4 @@ opencv-python
 shapely
 scikit-image
 loguru
+matplotlib

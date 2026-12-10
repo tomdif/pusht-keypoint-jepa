@@ -134,7 +134,18 @@ Reading the table:
 
 Keypoint allocation per checkpoint comes from `tools/kp_alloc.py`.
 
-### 4.3 What limits the result at d = 25
+### 4.3 The latent space
+
+![3D PCA of the latent](docs/pca3d_s0.png)
+
+3D PCA of the seed-0 model's 32-d latent on 6,000 held-out frames.
+- Position is laid out smoothly: PC1 (38% of variance) follows horizontal position and PC2 (32%) vertical position, for both the agent and the block, with no folds or breaks. That's what lets plain L2 distance in the latent work as the planning cost.
+- The cloud is a filled volume rather than a thin sheet, as expected for a scene with about 5 degrees of freedom encoded fairly directly.
+- Block angle is only partly in the top 3 components (PC3, |r| ≈ 0.45), so it looks speckled here. It's still fully in the latent: a linear readout recovers it at R² 0.90.
+
+Made with `tools/pca_latents.py` (encode frames) and `tools/plot_pca3d.py` (plot).
+
+### 4.4 What limits the result at d = 25
 
 | Test | Result | Conclusion |
 |---|---|---|
@@ -182,6 +193,7 @@ OFF=0 python sim_ceiling.py 100 25 300 30
 python tools/summarize.py          # one line per run
 python tools/kp_alloc.py           # agent / block keypoint allocation per checkpoint
 python tools/failure_overlap.py    # per-episode failure overlap: simulator vs oracle vs recipe
+KP_LOGT=0 python tools/pca_latents.py checkpoints/eqvrec_kp_sig03inv_s0.pt lat.npz && python tools/plot_pca3d.py lat.npz docs/pca3d_s0.png
 ```
 
 Baselines: `python jepa_pusht.py {oracle,sg,ema,recon,sigreg,vicreg,emasig,ln,emaln,emaln_spec,sigproj}`; prefix `kp_` for the keypoint encoder. All options are documented at the top of `jepa_pusht.py`.
@@ -193,7 +205,8 @@ jepa_pusht.py         encoders (CNN / keypoint), predictor, all losses, training
 sim_ceiling.py        same open-loop CEM with the true simulator as the model
 prep_data.py          LeWM .h5 -> local_pusht/pusht_state.npz
 scripts/              train1.sh (train + eval one config), eval1.sh (eval a saved checkpoint)
-tools/                summarize.py, kp_alloc.py, failure_overlap.py
+tools/                summarize.py, kp_alloc.py, failure_overlap.py, pca_latents.py + plot_pca3d.py (latent PCA figure)
+docs/                 figures
 results/runs/         one JSON per run: config, success, training log, probes
 checkpoints/          the 6 recipe checkpoints (seeds 0-5), eqvrec_kp_sig03inv_s*.pt
 results/episodes/     per-episode success for the diagnostic evaluations (sim_*.txt = simulator ceiling)
