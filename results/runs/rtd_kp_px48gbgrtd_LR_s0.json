@@ -1,0 +1,19 @@
+{
+ "method": "rtd_kp_px48gbgrtd_LR",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 0,
+ "params": 429649,
+ "success": 86.0,
+ "diag": {
+  "probe_r2": 0.9231797687157931,
+  "probe_r2_agent": 0.9990059973213516,
+  "probe_r2_block": 0.9781035877562241,
+  "probe_r2_angle": 0.7924297210698037,
+  "align": 0.7802972190776292
+ },
+ "train_time": 0.45882296562194824,
+ "log": []
+}

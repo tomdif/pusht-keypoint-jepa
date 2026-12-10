@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_px48gbgeqrtd_LR",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 5,
+ "params": 429649,
+ "success": 82.0,
+ "diag": {
+  "probe_r2": 0.9570597207677928,
+  "probe_r2_agent": 0.9982172745705769,
+  "probe_r2_block": 0.990403923513265,
+  "probe_r2_angle": 0.8825579642195368,
+  "align": 0.8316627791306416
+ },
+ "train_time": 0.3428518772125244,
+ "log": []
+}

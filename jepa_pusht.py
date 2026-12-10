@@ -16,7 +16,10 @@ env vars
                DUMP=file.json (per-episode success)
   real frames: PIX=1 (train/plan on the dataset's own frames instead of renders from state; needs px{RES}.npy from prep_frames.py)
                RESPX (48 or 64)  PXGRAY=1 (grayscale)  BGSUB=1 (subtract the static background: median of 20k frames)
-               Real-frame recipe: PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 python jepa_pusht.py kp_eqvrec 15000 0
+               Real-frame recipe: PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 RTD=1 python jepa_pusht.py kp_eqvrec 15000 0
+               RTD=w (random-teacher distillation: an MLP from the keypoints predicts the standardized features of a frozen,
+                      randomly initialized conv net on the same frame; label-free; RSEED teacher seed, RCH teacher channels, 8)
+               method rtd (kp_rtd): only the RTD / INV / ADD_SIG terms, no equivariance or reconstruction
   LeWM-protocol evaluation (see README section 5):
                MPC=1 (closed loop: plan MPC_H steps, execute MPC_K, re-observe, replan; budget MPC_BUDGET; LeWM = 25/25/50)
                ROWS=lewm (LeWM's own start states: any dataset row with >= d+1 steps left, rng seed 42)
@@ -190,10 +193,23 @@ dec = Dec().to(dev) if M == "recon" else (BlobDec().to(dev) if M == "eqvrec" els
 ADD_SIG = float(os.environ.get("ADD_SIG", 0)); INV = float(os.environ.get("INV", 0))
 inv = nn.Sequential(nn.Linear(2 * D, 256), nn.GELU(), nn.Linear(256, 2)).to(dev) if INV > 0 else None
 proj = nn.Sequential(nn.Linear(D, 128), nn.BatchNorm1d(128), nn.GELU(), nn.Linear(128, 128)).to(dev) if M == "sigproj" else None
+RTD = float(os.environ.get("RTD", 0)); rtdec = None     # random-teacher distillation: keypoints -> MLP -> features of a FROZEN RANDOM conv net
+if RTD > 0:                                            # (no pretraining, no labels; label-free keypoint recipe)
+    with torch.random.fork_rng(devices=[]):            # PyTorch default init from its own seed; leaves the training RNG untouched
+        torch.manual_seed(int(os.environ.get("RSEED", 0)) + 1000)
+        rteach = nn.Sequential(nn.Conv2d(CH, 32, 5, 1, 2), nn.GELU(), nn.Conv2d(32, 64, 3, 2, 1), nn.GELU(), nn.Conv2d(64, 64, 3, 2, 1), nn.GELU(),
+                               nn.Conv2d(64, int(os.environ.get("RCH", 8)), 3, 1, 1), nn.Flatten())
+    rteach = rteach.to(dev).eval().requires_grad_(False)
+    with torch.no_grad():
+        _r = torch.as_tensor(np.random.default_rng(5).choice(TR, 4096, replace=False), device=dev)
+        _f = torch.cat([rteach(obsr(_r[i:i + 1024])) for i in range(0, 4096, 1024)])
+        RT_MU, _sd = _f.mean(0), _f.std(0); RT_SD = _sd.clamp_min(0.05 * _sd.median())
+    rtdec = nn.Sequential(nn.Linear(D, 768), nn.GELU(), nn.Linear(768, 768), nn.GELU(), nn.Linear(768, 768), nn.GELU(), nn.Linear(768, _f.shape[1])).to(dev)
+    print("RTD teacher dims", _f.shape[1], flush=True)
 _k = torch.arange(K, dtype=torch.float32)                                   # orthonormal DCT-II over the K rollout steps
 UDCT = torch.cos(np.pi / K * (_k[None] + 0.5) * _k[:, None]) * torch.sqrt(torch.tensor(2.0 / K)); UDCT[0] /= np.sqrt(2.0); UDCT = UDCT.to(dev)
 WDCT = torch.tensor([1.0] + [float(os.environ.get("AC_W", 2.0))] * (K - 1), device=dev)   # E2EWAM AC:DC = 2:1
-params = list(preds.parameters()) + ([] if M == "oracle" else list(enc.parameters())) + (list(dec.parameters()) if dec else []) + (list(proj.parameters()) if proj else []) + (list(inv.parameters()) if inv is not None else [])
+params = list(preds.parameters()) + ([] if M == "oracle" else list(enc.parameters())) + (list(dec.parameters()) if dec else []) + (list(proj.parameters()) if proj else []) + (list(inv.parameters()) if inv is not None else []) + (list(rtdec.parameters()) if rtdec is not None else [])
 opt = torch.optim.AdamW(params, LR, weight_decay=1e-4)
 sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR, total_steps=STEPS + 1, pct_start=0.05)
 tgt = copy.deepcopy(enc).requires_grad_(False) if M in ("ema", "emasig", "emaln", "emaln_spec") else None
@@ -256,10 +272,15 @@ for step in range(0 if LOAD else STEPS + 1):
             exr = torch.cat([c_ * zf[:, :nk] - s_ * zf[:, nk:], s_ * zf[:, :nk] + c_ * zf[:, nk:]], 1)
             reg = reg + ROTEQ * LAM * 10 * F.mse_loss(zr, exr)
         if M == "eqvrec": reg = reg + float(os.environ.get("LAM_REC", 1.0)) * F.mse_loss(dec(zf), x.view(K + 2, BS, CH, RES, RES)[1])
+    elif M == "rtd": reg = torch.zeros((), device=dev)          # only the RTD / INV / ADD_SIG terms below
     elif M == "kvar": reg = LAM * F.relu(1 - torch.sqrt(zf.var(0) + 1e-4)).mean()
     elif M == "recon": reg = F.mse_loss(dec(zf), x.view(K + 2, BS, CH, RES, RES)[1])
     if ADD_SIG > 0: reg = reg + ADD_SIG * sigreg(zf)
     if INV > 0: reg = reg + INV * F.mse_loss(inv(torch.cat([z[1:K + 1].reshape(-1, D), z[2:K + 2].reshape(-1, D)], 1)), aa.reshape(-1, 2))
+    if RTD > 0:
+        x1 = x.view(K + 2, BS, CH, RES, RES)[1]
+        with torch.no_grad(): ft = (rteach(x1) - RT_MU) / RT_SD
+        reg = reg + RTD * F.mse_loss(rtdec(zf), ft)
     ANGSUP = float(os.environ.get("ANGSUP", 0))
     if ANGSUP > 0 and KPENC:                               # STATE-SUPERVISED variant: keypoints 0,1 pinned to the T's crossbar
         nk = D // 2; s1 = ss[1]; kps = float(os.environ.get("KP_SCALE", 3.0))   # (local (-45,15) and (45,15)), so their direction = block angle
@@ -269,7 +290,7 @@ for step in range(0 if LOAD else STEPS + 1):
         reg = reg + ANGSUP * F.mse_loss(torch.cat([zf[:, 0:2], zf[:, nk:nk + 2]], 1), torch.cat([tomap(wx), tomap(wy)], 1))
     loss = lp + reg
     opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); sched.step()
-    if KPENC and M == "eqvrec" and step % 500 == 0 and 1000 <= step < STEPS * 0.6:
+    if KPENC and M in ("eqvrec", "rtd") and step % 500 == 0 and 1000 <= step < STEPS * 0.6:
         with torch.no_grad():
             nk = D // 2; xy = torch.stack([zf[:, :nk], zf[:, nk:]], -1)          # [B,nk,2]
             sd = xy.std(0).norm(dim=-1); kps = float(os.environ.get("KP_SCALE", 3.0))
