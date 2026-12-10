@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_px48gbgrot_d15",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 0,
+ "params": 429649,
+ "success": 96.0,
+ "diag": {
+  "probe_r2": 0.9810653397025951,
+  "probe_r2_agent": 0.9992170643125238,
+  "probe_r2_block": 0.9930522030418198,
+  "probe_r2_angle": 0.9509267517534419,
+  "align": 0.8853035616327296
+ },
+ "train_time": 140.70622611045837,
+ "log": []
+}

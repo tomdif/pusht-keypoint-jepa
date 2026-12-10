@@ -17,6 +17,14 @@ env vars
   real frames: PIX=1 (train/plan on the dataset's own frames instead of renders from state; needs px{RES}.npy from prep_frames.py)
                RESPX (48 or 64)  PXGRAY=1 (grayscale)  BGSUB=1 (subtract the static background: median of 20k frames)
                Real-frame recipe: PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 python jepa_pusht.py kp_eqvrec 15000 0
+  LeWM-protocol evaluation (see README section 5):
+               MPC=1 (closed loop: plan MPC_H steps, execute MPC_K, re-observe, replan; budget MPC_BUDGET; LeWM = 25/25/50)
+               ROWS=lewm (LeWM's own start states: any dataset row with >= d+1 steps left, rng seed 42)
+  planner-cost experiments (none beat plain terminal L2; kept for reproducibility):
+               COST_MIN=1 (score a rollout by its best step)  TDH=head.pt (learned temporal-distance cost; trained on first use)
+               TDW (mix weight with L2)  KPW=wa,wb (weight agent/block keypoints; labels from state, diagnostic only)
+  training variants: ROTEQ=1 (rotation equivariance, real frames)  ROTMAX (deg, 45)
+               ANGSUP=1 (STATE-SUPERVISED: pins keypoints 0,1 to the T's crossbar using the true block pose)  KPW01=w
   data       : PUSHT_DIR (folder with pusht_state.npz, px48.npy / px64.npy and the stable_worldmodel PushT env; default ./local_pusht)
 """
 import os, sys, json, time, copy
@@ -95,6 +103,12 @@ def shift_img(x, p):                                   # translate images by p p
     g = F.affine_grid(th, list(x.shape), align_corners=False)
     if BGSUB: return F.grid_sample(x, g, align_corners=False, padding_mode="zeros")   # background removed: only objects move, fill 0
     return F.grid_sample(x - 1, g, align_corners=False, padding_mode="zeros") + 1
+
+
+def rot_img(x, th):                                    # rotate images by th [B] radians about the centre; uncovered area = 0
+    c, s_ = torch.cos(th), torch.sin(th); z0 = torch.zeros_like(c)
+    A = torch.stack([torch.stack([c, s_, z0], -1), torch.stack([-s_, c, z0], -1)], 1)
+    return F.grid_sample(x, F.affine_grid(A, x.shape, align_corners=False), padding_mode="zeros", align_corners=False)
 
 
 def obs(s):
@@ -202,6 +216,7 @@ def rollout_r2(n=512, T=32):
     return out
 
 
+TLOC = torch.tensor([[-45., 15.], [45., 15.]], device=dev)
 gtr = np.random.default_rng(SEED + 1); t0 = time.time(); log = []
 for step in range(0 if LOAD else STEPS + 1):
     rows = torch.as_tensor(TR[gtr.integers(0, len(TR), BS)], device=dev)
@@ -234,11 +249,24 @@ for step in range(0 if LOAD else STEPS + 1):
         nk = D // 2
         exp = torch.cat([zf[:, :nk] + k * sh[:, :1], zf[:, nk:] + k * sh[:, 1:]], 1)
         reg = LAM * 10 * F.mse_loss(zsh, exp)
+        ROTEQ = float(os.environ.get("ROTEQ", 0))
+        if ROTEQ > 0 and PIX:                              # rotation-equivariance: rotate the frame, keypoints must rotate with it
+            th = (torch.rand(BS, device=dev) * 2 - 1) * float(os.environ.get("ROTMAX", 45)) * np.pi / 180
+            zr = enc(rot_img(x.view(K + 2, BS, CH, RES, RES)[1], th)); c_, s_ = torch.cos(th)[:, None], torch.sin(th)[:, None]
+            exr = torch.cat([c_ * zf[:, :nk] - s_ * zf[:, nk:], s_ * zf[:, :nk] + c_ * zf[:, nk:]], 1)
+            reg = reg + ROTEQ * LAM * 10 * F.mse_loss(zr, exr)
         if M == "eqvrec": reg = reg + float(os.environ.get("LAM_REC", 1.0)) * F.mse_loss(dec(zf), x.view(K + 2, BS, CH, RES, RES)[1])
     elif M == "kvar": reg = LAM * F.relu(1 - torch.sqrt(zf.var(0) + 1e-4)).mean()
     elif M == "recon": reg = F.mse_loss(dec(zf), x.view(K + 2, BS, CH, RES, RES)[1])
     if ADD_SIG > 0: reg = reg + ADD_SIG * sigreg(zf)
     if INV > 0: reg = reg + INV * F.mse_loss(inv(torch.cat([z[1:K + 1].reshape(-1, D), z[2:K + 2].reshape(-1, D)], 1)), aa.reshape(-1, 2))
+    ANGSUP = float(os.environ.get("ANGSUP", 0))
+    if ANGSUP > 0 and KPENC:                               # STATE-SUPERVISED variant: keypoints 0,1 pinned to the T's crossbar
+        nk = D // 2; s1 = ss[1]; kps = float(os.environ.get("KP_SCALE", 3.0))   # (local (-45,15) and (45,15)), so their direction = block angle
+        c_, s_ = torch.cos(s1[:, 4:5]), torch.sin(s1[:, 4:5]); lx, ly = TLOC[:, 0], TLOC[:, 1]
+        wx = s1[:, 2:3] + c_ * lx - s_ * ly; wy = s1[:, 3:4] + s_ * lx + c_ * ly
+        tomap = lambda w: ((w / 512 * (RES // 2) - 0.5) / (RES // 2 - 1) * 2 - 1) * kps      # world -> soft-argmax grid coords
+        reg = reg + ANGSUP * F.mse_loss(torch.cat([zf[:, 0:2], zf[:, nk:nk + 2]], 1), torch.cat([tomap(wx), tomap(wy)], 1))
     loss = lp + reg
     opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); sched.step()
     if KPENC and M == "eqvrec" and step % 500 == 0 and 1000 <= step < STEPS * 0.6:
@@ -266,12 +294,22 @@ for step in range(0 if LOAD else STEPS + 1):
 from stable_worldmodel.envs.pusht.env import PushT
 
 
+def eval_rows(n, d):
+    """Evaluation start rows. Default: 100 held-out start states (fixed RNG), first n. ROWS=lewm: LeWM's own sampling
+    (le-wm eval.py: any dataset row with step_idx <= ep_len - d - 1, rng seed 42, n draws without replacement, sorted)."""
+    if os.environ.get("ROWS") == "lewm":
+        valid = np.nonzero(ST <= EPLEN[EP] - d - 1)[0]
+        g = np.random.default_rng(int(os.environ.get("ROWS_SEED", 42)))
+        return np.sort(valid[g.choice(len(valid) - 1, size=n, replace=False)])
+    ge = np.random.default_rng(1000); cand = HO[(ST[HO] + d < EPLEN[EP[HO]])]
+    return np.sort(cand[ge.choice(len(cand), 100, replace=False)])[:n]
+
+
 @torch.no_grad()
 def plan_eval(n=EVAL_N, d=DG, NS=300, NE=30, IT=30):
     enc.eval(); preds.eval()
     if os.environ.get("CEM_SEED"): torch.manual_seed(int(os.environ["CEM_SEED"]))
-    ge = np.random.default_rng(1000); cand = HO[(ST[HO] + d < EPLEN[EP[HO]])]
-    rows = np.sort(cand[ge.choice(len(cand), 100, replace=False)])[:n]
+    rows = eval_rows(n, d)
     r = torch.as_tensor(rows, device=dev)
     MS = [(enc, q_) for q_ in preds]
     for p_ in [x for x in os.environ.get("ENS", "").split(",") if x]:
@@ -283,8 +321,7 @@ def plan_eval(n=EVAL_N, d=DG, NS=300, NE=30, IT=30):
         Af = A.reshape(n * NS, d, 2); cost = 0
         for (e_, q_), (zg, z0, z1) in zip(MS, ZZ):
             za, zb = z0.repeat_interleave(NS, 0), z1.repeat_interleave(NS, 0)
-            for h in range(d): za, zb = zb, q_(za, zb, Af[:, h])
-            c_ = ((zb - zg.repeat_interleave(NS, 0)) ** 2).sum(-1).view(n, NS)
+            c_ = roll_cost(q_, za, zb, Af, d, zg.repeat_interleave(NS, 0), NS).view(n, NS)
             cost = cost + c_ / (c_.median(1, keepdim=True).values + 1e-8) if len(MS) > 1 else c_
         el = A.gather(1, cost.topk(NE, largest=False).indices[:, :, None, None].expand(-1, -1, d, 2))
         mu, sd = el.mean(1), el.std(1) + 0.02
@@ -297,6 +334,103 @@ def plan_eval(n=EVAL_N, d=DG, NS=300, NE=30, IT=30):
         ok.append(s_)
     if os.environ.get("DUMP"): json.dump(dict(rows=[int(x) for x in rows], ok=[bool(x) for x in ok]), open(os.environ["DUMP"], "w"))
     return 100 * float(np.mean(ok))
+
+
+COST_MIN = int(os.environ.get("COST_MIN", 0)); TDW = float(os.environ.get("TDW", 1.0)); tdh = None
+
+
+class TDH(nn.Module):                                  # learned temporal distance: (z, z_goal) -> expert steps between them / 10
+    def __init__(s, h=256):
+        super().__init__(); s.net = nn.Sequential(nn.Linear(3 * D, h), nn.GELU(), nn.Linear(h, h), nn.GELU(), nn.Linear(h, h), nn.GELU(), nn.Linear(h, 1))
+    def forward(s, a, b): return F.softplus(s.net(torch.cat([a, b, b - a], -1))).squeeze(-1)
+
+
+def train_tdh(path, steps=int(os.environ.get("TDH_STEPS", 4000)), B=1024, KM=60):
+    """Self-supervised: pairs (frame t, frame t+k) from the same training episode, target min(k, KM); 20% pairs from
+    random other rows, target KM. Encoder frozen. No state labels used."""
+    h = TDH().to(dev); o = torch.optim.AdamW(h.parameters(), 1e-3, weight_decay=1e-4); enc.eval(); g = np.random.default_rng(SEED + 7)
+    sch = torch.optim.lr_scheduler.OneCycleLR(o, 1e-3, total_steps=steps, pct_start=0.05)
+    def pairs(pool, B):
+        ra = pool[g.integers(0, len(pool), B)]; k = np.minimum(g.integers(0, KM + 21, B), EPLEN[EP[ra]] - 1 - ST[ra]); rb = ra + k
+        tg = np.minimum(k, KM).astype(np.float32); neg = g.random(B) < 0.2; rb[neg] = pool[g.integers(0, len(pool), neg.sum())]; tg[neg] = KM
+        with torch.no_grad(): za, zb = enc(obsr(torch.as_tensor(ra, device=dev))), enc(obsr(torch.as_tensor(rb, device=dev)))
+        return za, zb, torch.as_tensor(tg, device=dev), torch.as_tensor(~neg, device=dev)
+    for it in range(steps):
+        za, zb, tg, _ = pairs(TR, B)
+        za = za + 0.03 * torch.randn_like(za)                 # rollouts are slightly off the encoder manifold
+        loss = F.smooth_l1_loss(h(za, zb), tg / 10); o.zero_grad(); loss.backward(); o.step(); sch.step()
+    h.eval()
+    with torch.no_grad():
+        za, zb, tg, pos = pairs(HO, 4096); pr = h(za, zb) * 10
+        print("TDH", json.dumps(dict(mae_steps=round(float((pr - tg)[pos].abs().mean()), 2), corr=round(float(torch.corrcoef(torch.stack([pr[pos], tg[pos]]))[0, 1]), 3))), flush=True)
+    torch.save(h.state_dict(), path); return h
+
+
+CW = None                                             # optional per-latent-dim cost weights (KPW)
+
+
+def lat_cost(zb, zgr, NS):
+    c = (((zb - zgr) ** 2) * CW).sum(-1) if CW is not None else ((zb - zgr) ** 2).sum(-1)
+    if tdh is None: return c
+    t = tdh(zb, zgr)
+    if TDW >= 1: return t
+    cv, tv = c.view(-1, NS), t.view(-1, NS)
+    return ((1 - TDW) * cv / (cv.median(1, keepdim=True).values + 1e-8) + TDW * tv / (tv.median(1, keepdim=True).values + 1e-8)).reshape(-1)
+
+
+def roll_cost(q_, za, zb, Af, H, zgr, NS):             # terminal cost, or (COST_MIN=1) best cost over the whole rollout
+    best = None
+    for h in range(H):
+        za, zb = zb, q_(za, zb, Af[:, h])
+        if COST_MIN or h == H - 1:
+            c = lat_cost(zb, zgr, NS); best = c if best is None else torch.minimum(best, c)
+    return best
+
+
+@torch.no_grad()
+def plan_mpc(n=EVAL_N, d=DG, NS=300, NE=30, IT=30):
+    """Closed-loop (receding-horizon) evaluation: plan H steps with CEM, execute the first KX, re-observe, replan; budget BUD steps.
+    Observations of reached states are rendered by the simulator itself (real frames) or by our renderer (PIX=0)."""
+    H, KX, BUD = int(os.environ.get("MPC_H", 25)), int(os.environ.get("MPC_K", 5)), int(os.environ.get("MPC_BUDGET", 50))
+    enc.eval(); preds.eval()
+    if os.environ.get("CEM_SEED"): torch.manual_seed(int(os.environ["CEM_SEED"]))
+    rows = eval_rows(n, d); r = torch.as_tensor(rows, device=dev); rp = torch.as_tensor(np.where(ST[rows] > 0, rows - 1, rows), device=dev)
+    zg = enc(obsr(r + d)); zp, zc = enc(obsr(rp)), enc(obsr(r))
+    envs = []
+    for row in rows:
+        e = PushT(); e.reset(seed=0); e._set_state(S_all[row]); e._set_goal_state(S_all[row + d].astype(np.float64)); envs.append(e)
+    rend = PushT(); rend.reset(seed=0)
+    def enc_states(sts):
+        if PIX and M != "oracle":
+            ims = []
+            for st_ in sts: rend._set_state(np.asarray(st_, np.float64)); ims.append(rend.render())
+            x = torch.from_numpy(np.stack(ims)).to(dev).permute(0, 3, 1, 2).float()
+            x = F.interpolate(x, size=(RES, RES), mode="area").round().clamp(0, 255) / 127.5 - 1
+            x = x.mean(1, keepdim=True) if GRAY else x
+            return enc(x - BG if BGSUB else x)
+        return enc(obs(torch.as_tensor(np.stack(sts)[:, :5], device=dev, dtype=torch.float32)))
+    done = np.zeros(n, bool); mu = torch.zeros(n, H, 2, device=dev); last = [None] * n; prev = [None] * n
+    for t in range(0, BUD, KX):
+        sd = torch.ones_like(mu)
+        for it in range(IT):
+            A = (mu[:, None] + sd[:, None] * torch.randn(n, NS, H, 2, device=dev)).clamp(-3, 3); A[:, 0] = mu
+            Af = A.reshape(n * NS, H, 2); za, zb = zp.repeat_interleave(NS, 0), zc.repeat_interleave(NS, 0)
+            cost = roll_cost(pred, za, zb, Af, H, zg.repeat_interleave(NS, 0), NS).view(n, NS)
+            el = A.gather(1, cost.topk(NE, largest=False).indices[:, :, None, None].expand(-1, -1, H, 2))
+            mu, sd = el.mean(1), el.std(1) + 0.02
+        act = mu[:, :KX].cpu().numpy() * A_STD
+        for i, e in enumerate(envs):
+            for k in range(KX):
+                if done[i]: break
+                prev[i] = last[i] if last[i] is not None else None
+                e.step(act[i, k].astype(np.float64)); last[i] = np.asarray(e._get_obs(), np.float64)
+                if e.eval_state(S_all[rows[i] + d].astype(np.float64), e._get_obs())[0]: done[i] = True
+        if done.all(): break
+        live = [i for i in range(n)]
+        zc = enc_states([last[i] for i in live]); zp = enc_states([prev[i] if prev[i] is not None else last[i] for i in live])
+        mu = torch.cat([mu[:, KX:], torch.zeros(n, KX, 2, device=dev)], 1)
+    if os.environ.get("DUMP"): json.dump(dict(rows=[int(x) for x in rows], ok=[bool(x) for x in done]), open(os.environ["DUMP"], "w"))
+    return 100 * float(done.mean())
 
 
 @torch.no_grad()
@@ -314,7 +448,26 @@ def diag():
 DG_ = diag(); print("DIAG", json.dumps({k: round(v, 3) for k, v in DG_.items()}), flush=True)
 os.makedirs(os.path.join(HERE, "ckpts"), exist_ok=True)
 if not LOAD: torch.save(dict(enc=enc.state_dict(), pred=pred.state_dict(), preds=preds.state_dict()), os.path.join(HERE, f"ckpts/{M}{TAG}_s{SEED}.pt"))
-t1 = time.time(); succ = plan_eval(NS=int(os.environ.get("CEM_NS", 300)), IT=int(os.environ.get("CEM_IT", 30)), NE=int(os.environ.get("CEM_NE", 30)))
+if os.environ.get("TDH"):
+    tdh = TDH().to(dev)
+    if os.path.exists(os.environ["TDH"]): tdh.load_state_dict(torch.load(os.environ["TDH"], map_location=dev)); tdh.eval()
+    else: tdh = train_tdh(os.environ["TDH"])
+    tdh.requires_grad_(False)
+if os.environ.get("KPW01"):                           # upweight the two crossbar keypoints in the planner cost
+    CW = torch.ones(D, device=dev); nk = D // 2; CW[[0, 1, nk, nk + 1]] = float(os.environ["KPW01"])
+if os.environ.get("KPW") and KPENC:                 # DIAGNOSTIC: weight keypoints by the object they follow (labels via state R2)
+    wa, wb = map(float, os.environ["KPW"].split(",")); enc.eval(); nk = D // 2
+    rr = torch.as_tensor(np.random.default_rng(9).choice(HO, 4096, replace=False), device=dev)
+    with torch.no_grad(): zz = torch.cat([enc(obsr(rr[i:i + 1024])) for i in range(0, 4096, 1024)]).cpu().numpy()
+    ss = S_t[rr].cpu().numpy()
+    def _r2(Y, X):
+        X = np.c_[X, np.ones(len(X))]; W_ = np.linalg.lstsq(X, Y, rcond=None)[0]; return 1 - ((X @ W_ - Y) ** 2).sum() / ((Y - Y.mean(0)) ** 2).sum()
+    lab = []
+    for k in range(nk):
+        kp = np.c_[zz[:, k], zz[:, nk + k]]; a_, b_ = _r2(kp, ss[:, :2]), _r2(kp, ss[:, 2:4]); lab.append("A" if a_ > b_ + .1 else ("B" if b_ > a_ + .1 else "?"))
+    wk = np.array([wa if l == "A" else wb if l == "B" else 1.0 for l in lab]); CW = torch.as_tensor(np.r_[wk, wk], device=dev, dtype=torch.float32)
+    print("KPW", "".join(lab), flush=True)
+t1 = time.time(); succ = plan_mpc(NS=int(os.environ.get("CEM_NS", 300)), IT=int(os.environ.get("CEM_IT", 30)), NE=int(os.environ.get("CEM_NE", 30))) if os.environ.get("MPC") else plan_eval(NS=int(os.environ.get("CEM_NS", 300)), IT=int(os.environ.get("CEM_IT", 30)), NE=int(os.environ.get("CEM_NE", 30)))
 out = dict(method=M + TAG, K=K, D=D, lam=LAM, steps=STEPS, seed=SEED, params=n_model, success=succ, diag=DG_, train_time=t1 - t0, log=log)
 print("RESULT", M + TAG, "params", n_model, "succ", succ, f"train {t1 - t0:.0f}s", flush=True)
 os.makedirs(os.path.join(HERE, "results/runs"), exist_ok=True)

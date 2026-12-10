@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_sig03inv_TDMIN5",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 2,
+ "params": 429649,
+ "success": 70.0,
+ "diag": {
+  "probe_r2": 0.958106928589367,
+  "probe_r2_agent": 0.9986404766637502,
+  "probe_r2_block": 0.9879705190752536,
+  "probe_r2_angle": 0.8877097900290969,
+  "align": 0.8529014885126169
+ },
+ "train_time": 2.096264600753784,
+ "log": []
+}

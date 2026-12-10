@@ -13,6 +13,8 @@ Planning is strictly open-loop CEM (plan once, execute blind) on a flat L2 laten
 
 The same recipe on frames rendered from the simulator state, a cleaner setting used for all ablations below, gets 94.5% at 15 steps and 86.2% at 25. At 25 steps that matches an oracle that plans on the *true state* with the same learned predictor (87–89%); even the real simulator, used as a perfect model, tops out at 95% there.
 
+**On LeWM's own evaluation protocol** (its 50 start states, replanning once, 50-step budget) the model scores **90% on renders and 84% on real frames**, against LeWM's published 96% at 35× the parameters. Under those rules even the real simulator, used as a perfect model with the same CEM search, reaches only 90–94%. A variant that also supervises the block's angle with state labels brings real frames to 90%. Details and everything that didn't help are in §5.
+
 The ingredient that mattered most was **not** the anti-collapse regularizer. It was the **latent format: soft-argmax keypoints**, plus three losses that make keypoints split between the two objects instead of piling onto one.
 
 ---
@@ -42,7 +44,7 @@ Goal distance strongly affects difficulty under open-loop planning, so we report
 | Real frames (6 seeds) | 94.3 (92–97) | 82.5 (78–86) | 0.79–0.85 |
 | Renders (6 seeds) | 94.5 (93–96) | 86.2 (82–91) | 0.89–0.94 |
 
-On real frames the recipe needs one preprocessing step, background subtraction (§4.4). The rest of this README (the goal-distance sweep, ablations and diagnostics) uses renders, where the scene can be edited directly.
+On real frames the recipe needs one preprocessing step, background subtraction (§4.5). The rest of this README (the goal-distance sweep, ablations and diagnostics) uses renders, where the scene can be edited directly.
 
 ### Goal-distance sweep (renders)
 
@@ -196,16 +198,101 @@ The dataset's frames differ from the renders: color, the board's border and, mos
 - Color stays worse even with the background removed. A likely reason: where the grey block overlaps the green target, subtraction leaves a colored patch that changes with the overlap, a cue grayscale doesn't have.
 - 64×64 doesn't help, so resolution isn't the limit.
 
-## 5. Limitations
+## 5. Comparison under LeWM's evaluation protocol
 
-- **Real frames trail renders by about 4 points at 25 steps** (82.5 vs 86.2), with a slightly weaker angle encoding. Background subtraction assumes a static background, which holds in PushT.
+Everything above uses our own protocol: strictly open-loop, budget = goal distance, held-out start states. LeWM evaluates differently, so we re-ran the same checkpoints under its rules, taken from its `config/eval/pusht.yaml` and `eval.py`.
+
+| | Our protocol (§1) | LeWM's protocol |
+|---|---|---|
+| Start states | 100 from held-out episodes | 50 rows of the full dataset, `rng(42)`, any row with ≥ 26 steps left (45 of the 50 fall in our training episodes, as they do for LeWM) |
+| Execution | plan 25 steps once, execute blind | plan 25, execute 25, re-observe, replan; **budget 50 steps** |
+| Planner | CEM 300 × 30, 30 elites | same |
+| Success | env `eval_state`, any executed step | same |
+
+After replanning, the model sees the simulator's own render of the reached state (it matches the dataset's frames to a mean absolute difference of 0.4/255). Flags: `ROWS=lewm MPC=1 MPC_H=25 MPC_K=25 MPC_BUDGET=50 EVAL_N=50 d=25`.
+
+### 5.1 Results
+
+Success (%) on LeWM's 50 start states, 6 seeds:
+
+| Model | Parameters | Success | Mean |
+|---|---|---|---|
+| LeWM (published) | 15M | | **96.0 ± 2.8** (3 seeds) |
+| DINO-WM (published by LeWM) | frozen DINOv2 | | 92.0 |
+| **Ours, renders** | 0.43M | 92, 86, 86, 90, 90, 96 | **90.0** |
+| **Ours, real frames** | 0.43M | 88, 84, 88, 84, 74, 84 | **83.7** |
+| Ours, real frames + angle supervision (§5.3, 3 seeds) | 0.43M | 90, 90, 90 | 90.0 |
+| PLDM (published by LeWM) | | | 78.0 |
+
+Simulator ceiling: the true simulator as the model, the same CEM search and rules (`sim_ceiling_lewm.py`, per-episode results in `results/sim/lewm_ceiling.txt`):
+
+| Cost used to rank plans | Success |
+|---|---|
+| flat L2 on agent + block pose, final step (as our planner) | 90 |
+| flat L2, best step along the plan | 88 |
+| shaped like the success rule (position / 20, angle / 20°), final step | **94** |
+| shaped like the success rule, best step | 90 |
+
+Other views of the same checkpoints:
+- LeWM's rules on our 100 held-out start states: renders 89.0, real frames 86.8.
+- Open-loop (plan once, 25-step budget) on LeWM's 50 start states: renders 86.3, real frames 82.3.
+
+Reading this:
+- **Our renders sit at the ceiling of this search.** A perfect model ranked by a plain pose distance gets 90; our renders get 90.0.
+- **Real frames are 6 points lower,** and §5.3 shows why: the block's angle.
+- **LeWM's 96 is 2 points above the best simulator ceiling we measured.** One episode is worth 2 points here, so we can't tell whether its latent cost lines up better with the success rule or the gap is noise.
+
+### 5.2 What we tried that didn't help
+
+All on LeWM's 50 start states and rules; 6 seeds unless noted (baseline: real frames 83.7, renders 90.0).
+
+| Change | Real frames | Renders |
+|---|---|---|
+| Score each plan by its best step instead of its last (`COST_MIN=1`) | 86.3 | 87.0 |
+| … and replan every 5 steps (`MPC_K=5`) | 81.3 | 88.3 |
+| Learned temporal-distance cost (`TDH`; self-supervised from frame order; corr 0.89, error ≈ 6 steps) | 73.3 | 70.0 |
+| … with best-step scoring and replanning every 5 steps | 69.0 | 73.7 |
+| … mixed 50/50 with L2 (each step's cost normalized separately before the min, which skews it) | 59.3 | 53.7 |
+| Weight block keypoints ×2 / ×4 / ×8 in the cost (labels from state, diagnostic only; `KPW`) | 85.3 / 82.7 / 80.7 | 90.7 / 90.3 / 86.0 |
+| Agent keypoints ×0.5, block ×2 | 83.7 | 92.0 |
+| CEM 1,000 samples (100 elites) / 3,000 (300) | 85.3 / 85.3 | 89.3 / 91.3 |
+| 32 keypoints (3 seeds; same seeds with 16: real 86.7, renders 88.0) | 78.7 | 92.7 |
+| Real frames at 64×64 grayscale, background subtracted (3 seeds) | 82.7 | |
+| Rotation equivariance on real frames (`ROTEQ=1`, ±45°; 3 seeds) | 73.3 | |
+
+- **Planner changes don't move the number.** Cost shape, best-step scoring, replanning frequency and search size all stay within the noise of 50 episodes.
+- **The learned distance is too coarse near the goal.** An error of about 6 steps can't separate "almost there" from "there", and CEM can find rollouts it misjudges.
+- **Block weighting doesn't help** because 10–12 of the 16 keypoints already sit on the block, and the success rule also needs the agent in place.
+- **32 keypoints mostly duplicate each other.** About 25 of 32 are restarted as dead or duplicate every 500 steps.
+- **Rotation equivariance raises the angle probe** (R² 0.92–0.95) **but makes planning worse.** A readable angle isn't the same as a latent that plans well.
+
+### 5.3 Angle-supervised variant (uses state labels)
+
+This variant is **not self-supervised**: it uses the simulator's true block pose during training. Keypoints 0 and 1 are pinned to two points on the T's crossbar (local (−45, 15) and (45, 15)), so the line between them points along the block's angle (`ANGSUP=1`). Everything else is the real-frame recipe. 3 seeds:
+
+| | Real-frame recipe (same seeds) | + angle supervision |
+|---|---|---|
+| Block-angle probe R² | 0.79–0.85 | **0.998** |
+| LeWM protocol | 88, 84, 88 (86.7) | **90, 90, 90 (90.0)** |
+| … crossbar keypoints weighted ×4 in the cost (`KPW01=4`) | | 88.7 |
+| Our protocol, goal 25 steps | 83, 81, 78 (80.7) | 85, 85, 79 (83.0) |
+| Our protocol, goal 15 steps | 96, 97, 94 (95.7) | 90, 98, 93 (93.7) |
+
+- **The angle is what separates real frames from renders.** With it encoded almost perfectly, real frames match renders under LeWM's rules (90.0).
+- **A perfect angle doesn't get past the ~90% ceiling of this search.**
+- Checkpoints: `checkpoints/eqvrec_kp_px48gbgang_s{0,1,2}.pt`.
+
+## 6. Limitations
+
+- **Below LeWM on its own benchmark:** 90% on renders and 84% on real frames vs 96% (§5), with 35× fewer parameters and 48×48 grayscale input.
+- **Real frames trail renders by about 4 points at 25 steps** (82.5 vs 86.2), with a weaker angle encoding. Supervising the angle closes the gap but needs state labels (§5.3). Background subtraction assumes a static background, which holds in PushT.
 
 - **Goal distance matters.** 50/50 at d = 15 holds for one of 6 seeds (the others get 48–49); at d = 25 single models average 86%.
 - **50-episode scores are noisy.** At a true rate of 95%, a run comes out 50/50 only ~8% of the time. We report 100-episode rates and multiple seeds for that reason.
 - **Timing was measured on a shared GPU** (6–8 concurrent runs), so wall-clock numbers aren't single-job figures.
 - **Pixel methods got fewer seeds** (1–2 each) than the keypoint variants, because they failed by wide margins.
 
-## 6. Reproduce
+## 7. Reproduce
 
 ```bash
 pip install -r requirements.txt
@@ -233,6 +320,14 @@ bash scripts/eval1.sh kp_eqvrec 0 _sig03inv _ens6 KP_LOGT=0 ADD_SIG=0.03 INV=1 E
 # real-simulator ceiling (CPU, shard with OFF): N episodes, goal distance, CEM samples, iterations
 OFF=0 python sim_ceiling.py 100 25 300 30
 
+# LeWM's protocol (section 5): its 50 start states, plan 25 / execute 25 / replan, budget 50
+bash scripts/eval1.sh kp_eqvrec 0 _sig03inv _LR KP_LOGT=0 ADD_SIG=0.03 INV=1 ROWS=lewm EVAL_N=50 d=25 MPC=1 MPC_H=25 MPC_K=25 MPC_BUDGET=50
+bash scripts/eval1.sh kp_eqvrec 0 _px48gbg _LR KP_LOGT=0 ADD_SIG=0.03 INV=1 PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 ROWS=lewm EVAL_N=50 d=25 MPC=1 MPC_H=25 MPC_K=25 MPC_BUDGET=50
+# simulator ceiling under LeWM's rules: one process per episode; COST=l2|succ, MIN=0 (final step) | 1 (best step)
+for o in $(seq 0 49); do OMP_NUM_THREADS=1 OFF=$o COST=succ MIN=0 python sim_ceiling_lewm.py > sim_succ_$o.txt & done; wait
+# angle-supervised variant (state labels): train with ANGSUP=1 on top of the real-frame recipe
+PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 ANGSUP=1 TAG=_px48gbgang python jepa_pusht.py kp_eqvrec 15000 0
+
 # tables
 python tools/summarize.py          # one line per run
 python tools/kp_alloc.py           # agent / block keypoint allocation per checkpoint
@@ -242,18 +337,21 @@ KP_LOGT=0 python tools/pca_latents.py checkpoints/eqvrec_kp_sig03inv_s0.pt lat.n
 
 Baselines: `python jepa_pusht.py {oracle,sg,ema,recon,sigreg,vicreg,emasig,ln,emaln,emaln_spec,sigproj}`; prefix `kp_` for the keypoint encoder. All options are documented at the top of `jepa_pusht.py`.
 
-## 7. Layout
+## 8. Layout
 
 ```
 jepa_pusht.py         encoders (CNN / keypoint), predictor, all losses, training, CEM evaluation, probes
 sim_ceiling.py        same open-loop CEM with the true simulator as the model
+sim_ceiling_lewm.py   simulator ceiling under LeWM's rules, with a flat-L2 or success-shaped cost
 prep_data.py          LeWM .h5 -> local_pusht/pusht_state.npz (states, actions, episode indices)
 prep_frames.py        LeWM .h5 -> local_pusht/px48.npy (downsampled real frames, for PIX=1)
 scripts/              train1.sh (train + eval one config), eval1.sh (eval a saved checkpoint)
 tools/                summarize.py, kp_alloc.py, failure_overlap.py, pca_latents.py + plot_pca3d.py (latent PCA figure)
 docs/                 figures
 results/runs/         one JSON per run: config, success, training log, probes
-checkpoints/          6 real-frame checkpoints (eqvrec_kp_px48gbg_s*.pt) and 6 render checkpoints (eqvrec_kp_sig03inv_s*.pt), seeds 0-5
+checkpoints/          6 real-frame checkpoints (eqvrec_kp_px48gbg_s*.pt) and 6 render checkpoints (eqvrec_kp_sig03inv_s*.pt), seeds 0-5;
+                      3 angle-supervised real-frame checkpoints (eqvrec_kp_px48gbgang_s0-2.pt, uses state labels)
+results/sim/          simulator ceiling under LeWM's rules, per episode
 results/episodes/     per-episode success for the diagnostic evaluations (sim_*.txt = simulator ceiling)
 local_pusht/stable_worldmodel/   trimmed copy of the PushT env from stable-worldmodel (MIT, see its LICENSE)
 ```

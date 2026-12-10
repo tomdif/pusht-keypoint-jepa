@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_px48gbgang_d15",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 0,
+ "params": 429649,
+ "success": 90.0,
+ "diag": {
+  "probe_r2": 0.9988228236228535,
+  "probe_r2_agent": 0.9989994777415723,
+  "probe_r2_block": 0.9997020466701476,
+  "probe_r2_angle": 0.9977669464568404,
+  "align": 0.8548505049433429
+ },
+ "train_time": 0.9088230133056641,
+ "log": []
+}

@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_px64gbg_LR",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 1,
+ "params": 429649,
+ "success": 84.0,
+ "diag": {
+  "probe_r2": 0.9340922236877086,
+  "probe_r2_agent": 0.9976957436627598,
+  "probe_r2_block": 0.9788125555378802,
+  "probe_r2_angle": 0.825768371862486,
+  "align": 0.872052234343596
+ },
+ "train_time": 0.6467456817626953,
+ "log": []
+}

@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_px48gbg_MIN5",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 3,
+ "params": 429649,
+ "success": 74.0,
+ "diag": {
+  "probe_r2": 0.9307891900489159,
+  "probe_r2_agent": 0.9979492813897857,
+  "probe_r2_block": 0.9751158453171536,
+  "probe_r2_angle": 0.8193024434398086,
+  "align": 0.8813887390238286
+ },
+ "train_time": 1.337273359298706,
+ "log": []
+}

@@ -1,0 +1,19 @@
+{
+ "method": "eqvrec_kp_px48gbgang_LRw4",
+ "K": 16,
+ "D": 32,
+ "lam": 0.1,
+ "steps": 0,
+ "seed": 1,
+ "params": 429649,
+ "success": 90.0,
+ "diag": {
+  "probe_r2": 0.9989571492083069,
+  "probe_r2_agent": 0.9991678587251756,
+  "probe_r2_block": 0.9996689809330492,
+  "probe_r2_angle": 0.9980346079666959,
+  "align": 0.8351935815626684
+ },
+ "train_time": 0.4816005229949951,
+ "log": []
+}
