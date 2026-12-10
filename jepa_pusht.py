@@ -14,7 +14,10 @@ env vars
   planning   : EVAL_N (episodes, 50)  d (goal offset, 25)  CEM_NS (300)  CEM_IT (30)  CEM_NE (30)  CEM_SEED
                LOAD=ckpt.pt (skip training, evaluate a checkpoint)  ENS=a.pt,b.pt (sum of median-normalised costs)
                DUMP=file.json (per-episode success)
-  data       : PUSHT_DIR (folder with pusht_state.npz and the stable_worldmodel PushT env; default ./local_pusht)
+  real frames: PIX=1 (train/plan on the dataset's own frames instead of renders from state; needs px{RES}.npy from prep_frames.py)
+               RESPX (48 or 64)  PXGRAY=1 (grayscale)  BGSUB=1 (subtract the static background: median of 20k frames)
+               Real-frame recipe: PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 python jepa_pusht.py kp_eqvrec 15000 0
+  data       : PUSHT_DIR (folder with pusht_state.npz, px48.npy / px64.npy and the stable_worldmodel PushT env; default ./local_pusht)
 """
 import os, sys, json, time, copy
 os.environ.setdefault("OMP_NUM_THREADS", "4")
@@ -26,7 +29,9 @@ dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_a
 M = sys.argv[1]; STEPS = int(sys.argv[2]) if len(sys.argv) > 2 else 15000; SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 K = int(os.environ.get("K", 16)); D = int(os.environ.get("D", 32)); LAM = float(os.environ.get("LAM", 0.1))
 EVAL_N = int(os.environ.get("EVAL_N", 50)); DG = int(os.environ.get("d", 25)); TAG = os.environ.get("TAG", "")
-BS, LR, RES = 128, 1e-3, 48
+PIX = int(os.environ.get("PIX", 0)); GRAY = int(os.environ.get("PXGRAY", 0))
+BS, LR, RES = 128, 1e-3, (int(os.environ.get("RESPX", 48)) if PIX else 48)
+CH = 3 if (PIX and not GRAY) else 1
 KPENC = M.startswith("kp_")
 if KPENC: M = M[3:]; TAG = "_kp" + TAG
 if M == "oracle": D = 6
@@ -62,6 +67,36 @@ def render(s):                                        # [B,5] -> [B,1,48,48] gra
 MU = torch.tensor([256., 256, 256, 256, 0, 0], device=dev); SD = torch.tensor([100., 100, 100, 100, .7, .7], device=dev)
 
 
+if PIX:
+    PXS = np.load(os.path.join(LP, f"px{RES}.npy"), mmap_mode="r")   # [N,RES,RES,3] uint8 real dataset frames, memory-mapped (shared page cache)
+
+
+BGSUB = int(os.environ.get("BGSUB", 0))
+if PIX and BGSUB:                                      # static background (board, border, goal T) = per-pixel median over random frames
+    _bgf = os.path.join(os.path.dirname(PXS.filename), f"bg{RES}.npy")
+    if os.path.exists(_bgf): _bg = np.load(_bgf)
+    else:                                              # row-by-row reads: fancy-indexing a large memmap can be very slow
+        _ix = np.sort(np.random.default_rng(7).choice(len(PXS), 20000, replace=False))
+        _bg = np.median(np.stack([np.asarray(PXS[i]) for i in _ix]).astype(np.float32), 0); np.save(_bgf, _bg)
+    BG = torch.from_numpy(_bg).to(dev).permute(2, 0, 1)[None] / 127.5 - 1
+    if GRAY: BG = BG.mean(1, keepdim=True)
+
+
+def obsr(r):                                           # rows -> observations (real frames if PIX, else rendered from state)
+    if PIX and M != "oracle":
+        x = torch.from_numpy(PXS[r.cpu().numpy()]).to(dev).permute(0, 3, 1, 2).float() / 127.5 - 1
+        x = x.mean(1, keepdim=True) if GRAY else x
+        return x - BG if BGSUB else x
+    return obs(S_t[r])
+
+
+def shift_img(x, p):                                   # translate images by p pixels [B,2] (x,y); uncovered area = white background
+    th = torch.zeros(len(x), 2, 3, device=dev); th[:, 0, 0] = 1; th[:, 1, 1] = 1; th[:, :, 2] = -2 * p / RES
+    g = F.affine_grid(th, list(x.shape), align_corners=False)
+    if BGSUB: return F.grid_sample(x, g, align_corners=False, padding_mode="zeros")   # background removed: only objects move, fill 0
+    return F.grid_sample(x - 1, g, align_corners=False, padding_mode="zeros") + 1
+
+
 def obs(s):
     if M == "oracle":
         return (torch.stack([s[:, 0], s[:, 1], s[:, 2], s[:, 3], torch.cos(s[:, 4]), torch.sin(s[:, 4])], 1) - MU) / SD
@@ -70,16 +105,16 @@ def obs(s):
 
 class Enc(nn.Module):
     def __init__(s):
-        super().__init__(); ch = [1, 32, 64, 64, 64]; L = []
+        super().__init__(); ch = [CH, 32, 64, 64, 64]; L = []
         for i in range(4): L += [nn.Conv2d(ch[i], ch[i + 1], 4, 2, 1), nn.GroupNorm(8, ch[i + 1]), nn.GELU()]
-        s.conv = nn.Sequential(*L); s.fc = nn.Linear(64 * 3 * 3, D); s.ln = nn.LayerNorm(D, elementwise_affine=False) if M in ("ln", "emaln", "emaln_spec") else nn.Identity()
+        s.conv = nn.Sequential(*L); s.fc = nn.Linear(64 * (RES // 16) ** 2, D); s.ln = nn.LayerNorm(D, elementwise_affine=False) if M in ("ln", "emaln", "emaln_spec") else nn.Identity()
     def forward(s, x): return x if M == "oracle" else s.ln(s.fc(s.conv(x).flatten(1)))
 
 
 class KPEnc(nn.Module):                               # soft-argmax keypoints: latent = D/2 (x,y) coords in [-1,1]
     def __init__(s):
         super().__init__(); nk = D // 2
-        s.conv = nn.Sequential(nn.Conv2d(1, 32, 4, 2, 1), nn.GroupNorm(8, 32), nn.GELU(),
+        s.conv = nn.Sequential(nn.Conv2d(CH, 32, 4, 2, 1), nn.GroupNorm(8, 32), nn.GELU(),
                                nn.Conv2d(32, 64, 3, 1, 1), nn.GroupNorm(8, 64), nn.GELU(),
                                nn.Conv2d(64, 64, 3, 1, 1), nn.GroupNorm(8, 64), nn.GELU(),
                                nn.Conv2d(64, 64, 3, 1, 1), nn.GroupNorm(8, 64), nn.GELU(), nn.Conv2d(64, nk, 1))
@@ -95,7 +130,7 @@ class BlobDec(nn.Module):                             # keypoints -> Gaussian bl
         super().__init__(); nk = D // 2; h = RES // 2
         g = torch.linspace(-1, 1, h); s.register_buffer("gx", g[None, :].expand(h, -1)); s.register_buffer("gy", g[:, None].expand(-1, h))
         s.net = nn.Sequential(nn.Conv2d(nk, 64, 3, 1, 1), nn.GELU(), nn.Conv2d(64, 64, 3, 1, 1), nn.GELU(), nn.Upsample(scale_factor=2),
-                              nn.Conv2d(64, 32, 3, 1, 1), nn.GELU(), nn.Conv2d(32, 1, 3, 1, 1))
+                              nn.Conv2d(64, 32, 3, 1, 1), nn.GELU(), nn.Conv2d(32, CH, 3, 1, 1))
     def forward(s, z):
         nk = D // 2; c = z / float(os.environ.get("KP_SCALE", 3.0)); x, y = c[:, :nk, None, None], c[:, nk:, None, None]
         m = torch.exp(-((s.gx - x) ** 2 + (s.gy - y) ** 2) / (2 * 0.08 ** 2))
@@ -160,7 +195,7 @@ def rollout_r2(n=512, T=32):
     """open-loop: predicted vs encoded latent over T steps; R2 = 1 - mse/var(z)."""
     pool = HO[(ST[HO] + T < EPLEN[EP[HO]])]; r = torch.as_tensor(np.random.default_rng(5).choice(pool, n, replace=False), device=dev)
     with torch.no_grad():
-        zs = torch.stack([enc(obs(S_t[r + k - 1])) for k in range(T + 2)]); var = zs.reshape(-1, zs.shape[-1]).var(0).sum()
+        zs = torch.stack([enc(obsr(r + k - 1)) for k in range(T + 2)]); var = zs.reshape(-1, zs.shape[-1]).var(0).sum()
         za, zb = zs[0], zs[1]; out = []
         for k in range(T):
             za, zb = zb, pred(za, zb, A_t[r + k]); out.append(float(1 - ((zb - zs[k + 2]) ** 2).sum(-1).mean() / var))
@@ -172,7 +207,7 @@ for step in range(0 if LOAD else STEPS + 1):
     rows = torch.as_tensor(TR[gtr.integers(0, len(TR), BS)], device=dev)
     ss = torch.stack([S_t[rows + k - 1] for k in range(K + 2)])             # s_{t-1..t+K}
     aa = torch.stack([A_t[rows + k] for k in range(K)])
-    x = obs(ss.reshape(-1, 5)); z = enc(x).view(K + 2, BS, -1)
+    x = obsr(torch.stack([rows + k - 1 for k in range(K + 2)]).reshape(-1)); z = enc(x).view(K + 2, BS, -1)
     use_ema = M in ("ema", "emaln", "emaln_spec") or (M == "emasig" and step < EMAW)
     if use_ema:
         with torch.no_grad(): zt = tgt(x).view(K + 2, BS, -1)
@@ -193,14 +228,15 @@ for step in range(0 if LOAD else STEPS + 1):
     elif M == "svreg": reg = svreg(zf)
     elif M in ("eqv", "eqvrec"):                                   # shift-equivariance: translate scene by (dx,dy) world units,
         sh = (torch.rand(BS, 2, device=dev) * 2 - 1) * 60    # every keypoint must move by the matching soft-argmax amount
-        s1 = ss[1].clone(); s1[:, 0:2] += sh; s1[:, 2:4] += sh
         k = 2.0 / (RES // 2 - 1) / (512 / (RES // 2)) * float(os.environ.get("KP_SCALE", 3.0))
-        zsh = enc(obs(s1)); nk = D // 2
+        if PIX: zsh = enc(shift_img(x.view(K + 2, BS, CH, RES, RES)[1], sh * RES / 512))   # whole-frame shift (background moves too)
+        else: s1 = ss[1].clone(); s1[:, 0:2] += sh; s1[:, 2:4] += sh; zsh = enc(obs(s1))
+        nk = D // 2
         exp = torch.cat([zf[:, :nk] + k * sh[:, :1], zf[:, nk:] + k * sh[:, 1:]], 1)
         reg = LAM * 10 * F.mse_loss(zsh, exp)
-        if M == "eqvrec": reg = reg + float(os.environ.get("LAM_REC", 1.0)) * F.mse_loss(dec(zf), x.view(K + 2, BS, 1, RES, RES)[1])
+        if M == "eqvrec": reg = reg + float(os.environ.get("LAM_REC", 1.0)) * F.mse_loss(dec(zf), x.view(K + 2, BS, CH, RES, RES)[1])
     elif M == "kvar": reg = LAM * F.relu(1 - torch.sqrt(zf.var(0) + 1e-4)).mean()
-    elif M == "recon": reg = F.mse_loss(dec(zf), x.view(K + 2, BS, 1, RES, RES)[1])
+    elif M == "recon": reg = F.mse_loss(dec(zf), x.view(K + 2, BS, CH, RES, RES)[1])
     if ADD_SIG > 0: reg = reg + ADD_SIG * sigreg(zf)
     if INV > 0: reg = reg + INV * F.mse_loss(inv(torch.cat([z[1:K + 1].reshape(-1, D), z[2:K + 2].reshape(-1, D)], 1)), aa.reshape(-1, 2))
     loss = lp + reg
@@ -240,7 +276,7 @@ def plan_eval(n=EVAL_N, d=DG, NS=300, NE=30, IT=30):
     MS = [(enc, q_) for q_ in preds]
     for p_ in [x for x in os.environ.get("ENS", "").split(",") if x]:
         e_, q_ = copy.deepcopy(enc), copy.deepcopy(pred); ck_ = torch.load(p_, map_location=dev); e_.load_state_dict(ck_["enc"]); q_.load_state_dict(ck_["pred"]); e_.eval(); q_.eval(); MS.append((e_, q_))
-    ZZ = [(e_(obs(S_t[r + d])), e_(obs(S_t[r - 1])), e_(obs(S_t[r]))) for e_, _ in MS]
+    ZZ = [(e_(obsr(r + d)), e_(obsr(r - 1)), e_(obsr(r))) for e_, _ in MS]
     mu = torch.zeros(n, d, 2, device=dev); sd = torch.ones_like(mu)
     for it in range(IT):
         A = (mu[:, None] + sd[:, None] * torch.randn(n, NS, d, 2, device=dev)).clamp(-3, 3); A[:, 0] = mu
@@ -266,7 +302,7 @@ def plan_eval(n=EVAL_N, d=DG, NS=300, NE=30, IT=30):
 @torch.no_grad()
 def diag():
     pool = HO; r = torch.as_tensor(np.random.default_rng(9).choice(pool, 4096, replace=False), device=dev)
-    z = torch.cat([enc(obs(S_t[r[i:i + 1024]])) for i in range(0, 4096, 1024)]).cpu().double()
+    z = torch.cat([enc(obsr(r[i:i + 1024])) for i in range(0, 4096, 1024)]).cpu().double()
     s = S_t[r]; y = ((torch.stack([s[:, 0], s[:, 1], s[:, 2], s[:, 3], torch.cos(s[:, 4]), torch.sin(s[:, 4])], 1) - MU) / SD).cpu().double()
     Xa = torch.cat([z, torch.ones(len(z), 1, dtype=z.dtype)], 1); W = torch.linalg.solve(Xa[:3072].T @ Xa[:3072] + 1e-3 * torch.eye(Xa.shape[1], dtype=z.dtype), Xa[:3072].T @ y[:3072])
     r2 = (1 - ((Xa[3072:] @ W - y[3072:]) ** 2).mean(0) / y[3072:].var(0)).tolist()

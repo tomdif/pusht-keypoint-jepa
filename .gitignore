@@ -4,3 +4,5 @@ logs/
 __pycache__/
 *.pyc
 .DS_Store
+local_pusht/px*.npy
+local_pusht/bg*.npy

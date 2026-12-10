@@ -9,3 +9,4 @@ shapely
 scikit-image
 loguru
 matplotlib
+hdf5plugin

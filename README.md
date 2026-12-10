@@ -1,13 +1,17 @@
-# Keypoint JEPA on PushT: 50/50 open-loop planning with a 430k-parameter model and no stop-gradient
+# Keypoint JEPA on PushT: open-loop planning from pixels with a 430k-parameter model and no stop-gradient
 
 A small JEPA world model for PushT that plans from pixels. It's trained end to end with no stop-gradient and evaluated with strictly open-loop CEM planning on a flat L2 latent cost.
 
-**Result.** A **429,649-parameter** JEPA, trained for **15k steps** from **48×48 grayscale pixels** with **no stop-gradient and no EMA target**, solves:
+**Result.** A **~430k-parameter** JEPA, trained for **15k steps** on the **dataset's own frames** (downsampled to 48×48 grayscale, static background subtracted) with **no stop-gradient and no EMA target**:
 
-- **50/50** episodes under strict open-loop flat-L2 CEM when the goal is 15 steps ahead (seed 0: 50/50 in 7 of 10 planner seeds; every seed is ≥ 48/50; 93–96% over 100 episodes across 6 seeds);
-- **0.97 R²** for 32-step open-loop latent rollouts.
+| Goal distance | Success, 6 seeds × 100 episodes | 50-episode runs |
+|---|---|---|
+| 15 steps | 96, 97, 94, 92, 93, 94 (**mean 94.3**) | seed 1: **50/50 in 6 of 10** planner seeds (others 49/50); other seeds 48, 49, 44, 48, 46 |
+| 25 steps | 83, 81, 78, 85, 82, 86 (**mean 82.5**) | |
 
-When the goal is 25 steps ahead it reaches 86% (6-seed mean). That matches an oracle that plans on the *true state* with the same learned predictor (87–89%). At that distance even the real simulator, used as a perfect model, tops out at 95%.
+Planning is strictly open-loop CEM (plan once, execute blind) on a flat L2 latent cost. Latent rollouts stay at **R² 0.96–0.97 over 32 steps**.
+
+The same recipe on frames rendered from the simulator state, a cleaner setting used for all ablations below, gets 94.5% at 15 steps and 86.2% at 25. At 25 steps that matches an oracle that plans on the *true state* with the same learned predictor (87–89%); even the real simulator, used as a perfect model, tops out at 95% there.
 
 The ingredient that mattered most was **not** the anti-collapse regularizer. It was the **latent format: soft-argmax keypoints**, plus three losses that make keypoints split between the two objects instead of piling onto one.
 
@@ -17,8 +21,8 @@ The ingredient that mattered most was **not** the anti-collapse regularizer. It 
 
 | | |
 |---|---|
-| Data | LeWM PushT expert dataset (18,685 episodes, 2.34M transitions), state + action only; frames are rendered on the GPU from state |
-| Observation | 48×48 grayscale, frameskip 1 |
+| Data | LeWM PushT expert dataset (18,685 episodes, 2.34M transitions) |
+| Observation | 48×48 grayscale, frameskip 1. Two sources: **real frames** (the dataset's own 224×224 RGB frames, area-downsampled, grayscale, minus a fixed background frame) or **renders** (drawn on the GPU from the simulator state; used for the ablation study) |
 | Held-out set | 10% of episodes (fixed RNG); 100 evaluation start states drawn from them with a fixed RNG |
 | Goal | the dataset state `d` steps later (default `d = 25`, LeWM's setting); results reported for d = 10/15/20/25 |
 | Planner | CEM, 300 samples × 30 iterations, 30 elites, σ floor 0.02, horizon = `d` single-step actions |
@@ -30,6 +34,17 @@ The ingredient that mattered most was **not** the anti-collapse regularizer. It 
 Goal distance strongly affects difficulty under open-loop planning, so we report d = 10, 15, 20 and 25.
 
 ## 2. Headline results
+
+### Real frames vs renders
+
+| Input | Goal 15 steps | Goal 25 steps | Block-angle probe R² |
+|---|---|---|---|
+| Real frames (6 seeds) | 94.3 (92–97) | 82.5 (78–86) | 0.79–0.85 |
+| Renders (6 seeds) | 94.5 (93–96) | 86.2 (82–91) | 0.89–0.94 |
+
+On real frames the recipe needs one preprocessing step, background subtraction (§4.4). The rest of this README (the goal-distance sweep, ablations and diagnostics) uses renders, where the scene can be edited directly.
+
+### Goal-distance sweep (renders)
 
 Success rate (%) for the recipe in §3, 6 training seeds, 100 evaluation episodes each. "First 50" is the default 50-episode evaluation (`EVAL_N=50`).
 
@@ -48,7 +63,7 @@ Notes:
 
 Model size: encoder 94,385 + predictor 335,264 = **429,649** parameters. Latent: 16 keypoints × (x, y) = 32 dims.
 
-### 50-episode runs at d = 15 (`EVAL_N=50`)
+### 50-episode runs at d = 15, renders (`EVAL_N=50`)
 
 | Model | Planner seed | Success |
 |---|---|---|
@@ -61,6 +76,9 @@ CEM is stochastic, so the exact score depends on the device's RNG stream: on an 
 ## 3. The recipe
 
 ```
+# real frames
+PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 python jepa_pusht.py kp_eqvrec 15000 <seed>
+# renders
 KP_LOGT=0 ADD_SIG=0.03 INV=1 python jepa_pusht.py kp_eqvrec 15000 <seed>
 ```
 
@@ -77,7 +95,7 @@ KP_LOGT=0 ADD_SIG=0.03 INV=1 python jepa_pusht.py kp_eqvrec 15000 <seed>
 
 | Term | What it does | Why it's needed |
 |---|---|---|
-| **Shift-equivariance** (`10·λ`) | Translate the whole scene by up to ±60 world units; every keypoint must move by exactly the matching soft-argmax amount | Keypoints can't park on the static background, and their motion stays at full scale, so the latent stays "loud" (std ≈ 1) without a variance term |
+| **Shift-equivariance** (`10·λ`) | Translate the agent and block by up to ±60 world units (renders: edit the state and re-render; real frames: shift the background-subtracted frame); every keypoint must move by exactly the matching soft-argmax amount | Keypoints can't park on the static background, and their motion stays at full scale, so the latent stays "loud" (std ≈ 1) without a variance term |
 | **Keypoint reconstruction** (`LAM_REC=1`) | A small decoder must redraw the frame from Gaussian blobs at the keypoints alone | Forces the *block* to be covered: its position and angle are most of the pixels |
 | **Inverse dynamics** (`INV=1`) | An MLP predicts `a_t` from `(z_t, z_{t+1})` | Actions only move the agent, so this forces keypoints onto the *agent* |
 | **Light SIGReg** (`ADD_SIG=0.03`) | Epps–Pulley Gaussianity test on the latent batch | Balances how much agent vs. block count in L2 distance, i.e. in the planner's cost |
@@ -160,7 +178,27 @@ Made with `tools/pca_latents.py` (encode frames) and `tools/plot_pca3d.py` (plot
 
 So at d = 25 the remaining gap to the 95% simulator ceiling is mostly the **latent metric**: how each encoder's L2 weighs agent position, block position and block angle against the env's success rule. Averaging six encoders' metrics recovers most of it. Shorter goals (d ≤ 15) make the metric matter far less, which is where single models hit 50/50.
 
+### 4.5 Real frames: the static target T has to go
+
+The dataset's frames differ from the renders: color, the board's border and, most importantly, a fixed green target T that has the same shape as the block. On real frames the equivariance loss can only shift the whole frame, target included, so it no longer stops keypoints from settling on that static T. Two seeds per variant, 100 episodes:
+
+| Real-frame input | Goal 25 steps | Goal 15 steps | Block-angle probe R² |
+|---|---|---|---|
+| 48×48 color | 69 / 78 | 92 / 97 | 0.27 / 0.35 |
+| 64×64 color | 81 / 79 | 90 / 95 | 0.54 / 0.66 |
+| 48×48 grayscale | 78 / 70 | 93 / 91 | 0.69 / 0.66 |
+| 48×48 color, background subtracted | 86 / 77 | 92 / 95 | 0.44 / 0.38 |
+| 64×64 color, background subtracted | 75 / 77 | 93 / 95 | 0.51 / 0.59 |
+| **48×48 grayscale, background subtracted** | **83 / 81** | **96 / 97** | **0.85 / 0.79** |
+
+- Without background subtraction the block angle is poorly encoded (probe 0.27–0.69), and success at 25 steps drops 5–15 points.
+- Subtracting a fixed background frame (the per-pixel median of 20,000 frames) leaves only the agent and block, so shifting the frame moves only the objects again, as on renders. With grayscale that restores the angle (0.79–0.85) and most of the score; 4 more seeds confirm it (table in §2).
+- Color stays worse even with the background removed. A likely reason: where the grey block overlaps the green target, subtraction leaves a colored patch that changes with the overlap, a cue grayscale doesn't have.
+- 64×64 doesn't help, so resolution isn't the limit.
+
 ## 5. Limitations
+
+- **Real frames trail renders by about 4 points at 25 steps** (82.5 vs 86.2), with a slightly weaker angle encoding. Background subtraction assumes a static background, which holds in PushT.
 
 - **Goal distance matters.** 50/50 at d = 15 holds for one of 6 seeds (the others get 48–49); at d = 25 single models average 86%.
 - **50-episode scores are noisy.** At a true rate of 95%, a run comes out 50/50 only ~8% of the time. We report 100-episode rates and multiple seeds for that reason.
@@ -175,7 +213,13 @@ pip install -r requirements.txt
 # data: download pusht_expert_train.h5 from https://huggingface.co/collections/quentinll/lewm (see the LeWM README), then
 python prep_data.py /path/to/pusht_expert_train.h5      # -> local_pusht/pusht_state.npz
 
-# train + evaluate the recipe (prints RESULT ... succ X; writes results/runs/*.json and ckpts/*.pt)
+# real frames: shrink the dataset's frames once (~6 min on a GPU, 16 GB at 48 px), then train with PIX=1
+python prep_frames.py /path/to/pusht_expert_train.h5 48       # -> local_pusht/px48.npy
+PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 KP_LOGT=0 ADD_SIG=0.03 INV=1 EVAL_N=100 TAG=_px48gbg python jepa_pusht.py kp_eqvrec 15000 0
+# or evaluate the shipped real-frame checkpoint (seed 1: 50/50 at d=15 on CUDA in 6/10 planner seeds)
+bash scripts/eval1.sh kp_eqvrec 1 _px48gbg _check KP_LOGT=0 ADD_SIG=0.03 INV=1 PIX=1 RESPX=48 PXGRAY=1 BGSUB=1 d=15 EVAL_N=50
+
+# renders: train + evaluate the recipe (prints RESULT ... succ X; writes results/runs/*.json and ckpts/*.pt)
 KP_LOGT=0 ADD_SIG=0.03 INV=1 EVAL_N=100 TAG=_sig03inv python jepa_pusht.py kp_eqvrec 15000 0
 # or: bash scripts/train1.sh kp_eqvrec 0 _sig03inv KP_LOGT=0 ADD_SIG=0.03 INV=1
 
@@ -203,12 +247,13 @@ Baselines: `python jepa_pusht.py {oracle,sg,ema,recon,sigreg,vicreg,emasig,ln,em
 ```
 jepa_pusht.py         encoders (CNN / keypoint), predictor, all losses, training, CEM evaluation, probes
 sim_ceiling.py        same open-loop CEM with the true simulator as the model
-prep_data.py          LeWM .h5 -> local_pusht/pusht_state.npz
+prep_data.py          LeWM .h5 -> local_pusht/pusht_state.npz (states, actions, episode indices)
+prep_frames.py        LeWM .h5 -> local_pusht/px48.npy (downsampled real frames, for PIX=1)
 scripts/              train1.sh (train + eval one config), eval1.sh (eval a saved checkpoint)
 tools/                summarize.py, kp_alloc.py, failure_overlap.py, pca_latents.py + plot_pca3d.py (latent PCA figure)
 docs/                 figures
 results/runs/         one JSON per run: config, success, training log, probes
-checkpoints/          the 6 recipe checkpoints (seeds 0-5), eqvrec_kp_sig03inv_s*.pt
+checkpoints/          6 real-frame checkpoints (eqvrec_kp_px48gbg_s*.pt) and 6 render checkpoints (eqvrec_kp_sig03inv_s*.pt), seeds 0-5
 results/episodes/     per-episode success for the diagnostic evaluations (sim_*.txt = simulator ceiling)
 local_pusht/stable_worldmodel/   trimmed copy of the PushT env from stable-worldmodel (MIT, see its LICENSE)
 ```
